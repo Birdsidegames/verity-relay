@@ -4,6 +4,10 @@
 //  1) Liga uma conexao role=site a uma conexao role=game que usem o MESMO
 //     codigo de sala (?room=XXXX) e repassa mensagens JSON de um lado pro
 //     outro, sem entender o conteudo.
+//  1b) NOVO: o proprio Minecraft pode se conectar aqui com /connect (caminho
+//     /mc/SALA/TOKEN). Este arquivo faz o papel do antigo conector em Python:
+//     le o chat e o karma, manda pro site e devolve a resposta pro jogo.
+//     Assim funciona direto do celular, sem PC.
 //  2) Rota HTTP POST /ai: repassa uma chamada de IA (formato OpenAI) para um
 //     provedor da lista permitida (Groq, OpenRouter...), pro modo "nuvem" do site.
 //
@@ -18,6 +22,8 @@
 //   AI_RATE_PER_MIN    chamadas /ai por minuto por IP (padrao 20)
 //   WS_RATE_PER_MIN    conexoes WebSocket por minuto por IP (padrao 30)
 //   TRUST_PROXY_HOPS   quantos proxies confiaveis ha na frente (padrao 1, Render)
+//   VERITY_SELECTOR    seletor da entidade da Verity (padrao @e[tag=verity,c=1])
+//   MC_CHATS_PER_MIN   mensagens de chat por minuto por sala (padrao 20)
 
 const http = require("http");
 const https = require("https");
@@ -210,6 +216,162 @@ const server = http.createServer((req, res) => {
   send(res, 200, "Relay da Verity Nexus no ar.\n");
 });
 
+
+// ---------------------------------------------------------------- Minecraft direto
+// Acoes que o add-on aceita. Qualquer outra (inclusive transform_following_day,
+// que so o proprio jogo decide) e descartada aqui, nao importa o que a IA mandar.
+const MC_ALLOWED = new Set(["start_following", "stop_following", "drop_item", "play_sound",
+  "give_gift", "forgive", "transform_back", "return_to_player"]);
+const MC_RARE = ["diamond", "netherite", "emerald", "elytra", "totem", "nether_star", "beacon", "dragon"];
+const MC_QUERIES = new Set(["get_coords", "get_own_coords", "get_dimension"]);
+const VERITY_SELECTOR = (process.env.VERITY_SELECTOR || "@e[tag=verity,c=1]").replace(/[\r\n"]/g, "");
+const DIMENSIONS = { "0": "overworld", "1": "nether", "2": "the_end", overworld: "overworld", nether: "nether", the_end: "the_end", end: "the_end" };
+const chatLimiter = makeLimiter(+process.env.MC_CHATS_PER_MIN || 20, 60_000);
+const hintLimiter = makeLimiter(1, 60_000);
+
+const cleanName = (n) => String(n || "").replace(/["\\\r\n]/g, "").slice(0, 48);
+
+function parseTarget(result) {
+  const r = result || {};
+  const raw = r.details || r.statusMessage || "";
+  let data = null;
+  try { data = JSON.parse(raw); } catch {
+    const m = String(raw).match(/\[[\s\S]*\]|\{[\s\S]*\}/);
+    if (m) { try { data = JSON.parse(m[0]); } catch { data = null; } }
+  }
+  if (Array.isArray(data)) data = data[0];
+  if (!data || typeof data !== "object") return null;
+  const pos = data.position || {};
+  const [x, y, z] = ["x", "y", "z"].map((k) => Math.round(Number(pos[k])));
+  if ([x, y, z].some((n) => !Number.isFinite(n))) return null;
+  const dim = DIMENSIONS[String(data.dimension ?? "").toLowerCase()] || String(data.dimension ?? "desconhecida");
+  return { x, y, z, dimension: dim };
+}
+
+class McSession {
+  constructor(ws, room, r) {
+    this.ws = ws; this.room = room; this.r = r;
+    this.pending = new Map();
+    this.chatPlayers = new Map();   // id da conversa -> jogador (pra responder pra pessoa certa)
+    this.lastPlayer = "";
+  }
+  // a sala trata esta sessao como o "jogo": ela so precisa de readyState, send e close
+  get readyState() { return this.ws.readyState; }
+  close(code, reason) { try { this.ws.close(code, reason); } catch {} }
+  send(raw) { this.onSite(raw).catch((e) => log(`sala ${this.room}: erro tratando msg do site:`, e.message)); }
+
+  _env(purpose, body, rid) {
+    return JSON.stringify({ header: { version: 1, requestId: rid || crypto.randomUUID(), messagePurpose: purpose, messageType: "commandRequest" }, body });
+  }
+  _raw(purpose, body, rid) { if (this.ws.readyState === 1) this.ws.send(this._env(purpose, body, rid)); }
+  subscribe() { this._raw("subscribe", { eventName: "PlayerMessage" }); }
+
+  cmd(line, wait = true) {
+    const rid = crypto.randomUUID();
+    if (!wait) { this._raw("commandRequest", { origin: { type: "player" }, version: 1, commandLine: line }, rid); return Promise.resolve(null); }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => { this.pending.delete(rid); resolve(null); }, 2500);
+      this.pending.set(rid, (body) => { clearTimeout(timer); this.pending.delete(rid); resolve(body); });
+      this._raw("commandRequest", { origin: { type: "player" }, version: 1, commandLine: line }, rid);
+    });
+  }
+
+  async readState(player) {
+    const res = await this.cmd(`scoreboard players list "${cleanName(player)}"`);
+    const text = String((res && res.statusMessage) || "");
+    const score = (name) => {
+      for (const ln of text.split(/\r?\n/)) {
+        if (ln.includes(name)) { const m = ln.match(/-?\d+/); if (m) return parseInt(m[0], 10); }
+      }
+      return null;
+    };
+    let k = score("verity_karma");
+    const d = score("verity_demon");
+    if (k === null) { log(`sala ${this.room}: nao consegui ler o placar de ${cleanName(player)} (karma ficou em 50). Resposta: ${JSON.stringify(text.slice(0, 120))}`); k = 50; }
+    return { karma: Math.max(0, Math.min(100, k)), demon: d === 1 };
+  }
+
+  async onRaw(raw) {
+    let j; try { j = JSON.parse(raw); } catch { return; }
+    const h = j.header || {}, b = j.body || {};
+    if (h.messagePurpose === "commandResponse") {
+      const f = this.pending.get(h.requestId); if (f) f(b);
+    } else if (h.messagePurpose === "event" && h.eventName === "PlayerMessage" && b.type === "chat") {
+      const who = cleanName(b.sender), msg = String(b.message || "");
+      if (!who || !msg || msg.startsWith("/")) return;
+      this.handleChat(who, msg).catch((e) => log(`sala ${this.room}: erro no chat:`, e.message));
+    }
+  }
+
+  async handleChat(who, text) {
+    this.lastPlayer = who;
+    const site = this.r.site;
+    if (!site || site.readyState !== 1) {
+      if (hintLimiter(this.room)) this.say("§e[Verity]§r §7A mente da Verity está desligada. Abra o app e toque em Iniciar.");
+      return;
+    }
+    if (!chatLimiter(this.room)) { log(`sala ${this.room}: limite de chat atingido`); return; }
+    const { karma, demon } = await this.readState(who);
+    const id = crypto.randomUUID();
+    this.chatPlayers.set(id, who);
+    if (this.chatPlayers.size > 300) this.chatPlayers.delete(this.chatPlayers.keys().next().value);
+    log(`sala ${this.room}: ${who}: ${text.slice(0, 60)} (karma=${karma} demonio=${demon})`);
+    if (site.readyState === 1) site.send(JSON.stringify({ type: "chat", id, player: who, text: text.slice(0, 500), karma, demon }));
+  }
+
+  say(text) {
+    const payload = JSON.stringify({ rawtext: [{ text }] });
+    this.cmd("tellraw @a " + payload, false);
+  }
+
+  // mensagens que vieram do site
+  async onSite(raw) {
+    let m; try { m = JSON.parse(raw); } catch { return; }
+    if (m.type === "query") {
+      const result = await this.runQuery(String(m.action || ""), String(m.id || ""));
+      const site = this.r.site;
+      if (site && site.readyState === 1) site.send(JSON.stringify({ type: "query_result", id: m.id, result }));
+    } else if (m.type === "reply") {
+      this.applyReply(m);
+    }
+  }
+
+  async runQuery(action, id) {
+    if (!MC_QUERIES.has(action)) return "ação de consulta não suportada nesta versão";
+    if (this.ws.readyState !== 1) return "indisponível (Minecraft não conectado agora)";
+    if (action === "get_own_coords") {
+      const t = parseTarget(await this.cmd(`querytarget ${VERITY_SELECTOR}`));
+      if (!t) return "não consegui localizar minha própria entidade no jogo (o add-on precisa marcar a Verity com a tag verity)";
+      return `minhas coordenadas: x=${t.x} y=${t.y} z=${t.z} (${t.dimension})`;
+    }
+    const who = this.chatPlayers.get(id.split(":")[0]) || this.lastPlayer;
+    if (!who) return "indisponível (nenhum jogador falou ainda)";
+    const t = parseTarget(await this.cmd(`querytarget "${cleanName(who)}"`));
+    if (!t) return `não consegui ler a posição de ${who}`;
+    if (action === "get_dimension") return `${who} está em: ${t.dimension}`;
+    return `coordenadas de ${who}: x=${t.x} y=${t.y} z=${t.z}`;
+  }
+
+  applyReply(m) {
+    const who = this.chatPlayers.get(String(m.id || "")) || this.lastPlayer || "Jogador";
+    const message = String(m.message ?? m.text ?? "").replace(/\s*\n\s*/g, " ").trim().slice(0, 600);
+    const actions = [];
+    for (const a of Array.isArray(m.actions) ? m.actions : []) {
+      if (!a || typeof a !== "object" || !MC_ALLOWED.has(a.action)) continue;
+      const item = String((a.args && a.args.item_id) || "");
+      if (a.action === "drop_item" && MC_RARE.some((x) => item.includes(x))) continue;
+      actions.push({ action: a.action, args: (a.args && typeof a.args === "object") ? a.args : {} });
+      if (actions.length >= 6) break;
+    }
+    let kc = Number(m.karma_change ?? m.karma ?? 0);
+    if (!Number.isFinite(kc)) kc = 0;
+    kc = Math.max(-1, Math.min(1, kc));
+    const payload = JSON.stringify({ p: who, m: message, karma: kc, actions, lang: "pt" });
+    this.cmd("scriptevent verity:say " + payload, false);
+    log(`sala ${this.room}: Verity -> ${who}: ${message.slice(0, 60)}${actions.length ? " ações=" + actions.map((a) => a.action).join(",") : ""}`);
+  }
+}
+
 // ---------------------------------------------------------------- websocket
 // salas: codigo -> { site: ws|null, game: ws|null }
 const rooms = new Map();
@@ -227,9 +389,15 @@ const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 });
 wss.on("connection", (ws, req) => {
   const ip = clientIp(req);
   const url = new URL(req.url, "http://x");
-  const room = (url.searchParams.get("room") || "").trim();
-  const role = (url.searchParams.get("role") || "").trim();
-  const token = url.searchParams.get("token") || "";
+  let room = (url.searchParams.get("room") || "").trim();
+  let role = (url.searchParams.get("role") || "").trim();
+  let token = url.searchParams.get("token") || "";
+  // Minecraft: /connect wss://ENDERECO/mc/SALA/TOKEN  (tambem vale ?role=mc&room=..&token=..)
+  const mcPath = url.pathname.match(/^\/mc\/([^/]+)(?:\/([^/]+))?\/?$/);
+  if (mcPath) {
+    try { room = decodeURIComponent(mcPath[1]).trim(); if (mcPath[2]) token = decodeURIComponent(mcPath[2]); } catch { ws.close(4000, "Endereco invalido"); return; }
+    role = "mc";
+  }
 
   if (!wsLimiter(ip)) { ws.close(4029, "Muitas conexoes. Aguarde um minuto."); return; }
   if (!safeEqual(token, RELAY_TOKEN)) {
@@ -237,13 +405,37 @@ wss.on("connection", (ws, req) => {
     ws.close(4003, "Token invalido");
     return;
   }
-  if (!ROOM_RE.test(room) || (role !== "site" && role !== "game")) {
-    ws.close(4000, "Sala (4-64 letras/numeros) e role=site|game sao obrigatorios");
+  if (!ROOM_RE.test(room) || (role !== "site" && role !== "game" && role !== "mc")) {
+    ws.close(4000, "Sala (4-64 letras/numeros) e role=site|game|mc sao obrigatorios");
     return;
   }
   if (!rooms.has(room) && rooms.size >= MAX_ROOMS) { ws.close(4008, "Servidor cheio"); return; }
 
   const r = roomFor(room);
+
+  if (role === "mc") {
+    // o Minecraft entra como o "jogo" da sala; quem fala com ele e esta sessao
+    if (r.game) { try { r.game.close(4001, "Substituida por nova conexao"); } catch {} }
+    const sess = new McSession(ws, room, r);
+    r.game = sess;
+    ws.isAlive = true;
+    ws.noHeartbeat = true; // so manda ping (mantem a conexao viva), nunca derruba o jogo
+    log(`sala ${room}: minecraft conectou direto`);
+    if (r.site && r.site.readyState === 1) r.site.send(JSON.stringify({ type: "presence", role: "game", state: "online" }));
+    ws.on("pong", () => { ws.isAlive = true; });
+    ws.on("message", (data) => { sess.onRaw(data.toString()).catch((e) => log(`sala ${room}: erro lendo o jogo:`, e.message)); });
+    ws.on("close", () => {
+      if (r.game === sess) {
+        r.game = null;
+        if (r.site && r.site.readyState === 1) r.site.send(JSON.stringify({ type: "presence", role: "game", state: "offline" }));
+      }
+      log(`sala ${room}: minecraft saiu`);
+      if (!r.site && !r.game) rooms.delete(room);
+    });
+    ws.on("error", (err) => log(`sala ${room}: erro (minecraft)`, err.message));
+    sess.subscribe();
+    return;
+  }
   const other = role === "site" ? "game" : "site";
 
   if (r[role]) { try { r[role].close(4001, "Substituida por nova conexao"); } catch {} }
@@ -276,7 +468,7 @@ wss.on("connection", (ws, req) => {
 // derruba conexoes mortas (celular que perdeu sinal, PC suspenso...)
 const heartbeat = setInterval(() => {
   for (const ws of wss.clients) {
-    if (ws.isAlive === false) { ws.terminate(); continue; }
+    if (ws.isAlive === false && !ws.noHeartbeat) { ws.terminate(); continue; }
     ws.isAlive = false;
     try { ws.ping(); } catch {}
   }
