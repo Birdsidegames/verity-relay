@@ -24,6 +24,7 @@
 //   TRUST_PROXY_HOPS   quantos proxies confiaveis ha na frente (padrao 1, Render)
 //   VERITY_SELECTOR    seletor da entidade da Verity (padrao @e[tag=verity,c=1])
 //   MC_CHATS_PER_MIN   mensagens de chat por minuto por sala (padrao 20)
+//   ALLOW_IP_PAIRING   0 desliga o pareamento por IP (Minecraft sem caminho/token no /connect)
 
 const http = require("http");
 const https = require("https");
@@ -377,6 +378,7 @@ class McSession {
 const rooms = new Map();
 const ROOM_RE = /^[A-Za-z0-9_-]{4,64}$/;
 const MAX_ROOMS = 200;
+const IP_PAIRING = process.env.ALLOW_IP_PAIRING !== "0";
 
 function roomFor(code) {
   let r = rooms.get(code);
@@ -399,13 +401,28 @@ wss.on("connection", (ws, req) => {
     role = "mc";
   }
 
-  if (!wsLimiter(ip)) { ws.close(4029, "Muitas conexoes. Aguarde um minuto."); return; }
-  if (!safeEqual(token, RELAY_TOKEN)) {
+  if (!wsLimiter(ip)) { log(`ws recusada (limite por IP) ip=${ip}`); ws.close(4029, "Muitas conexoes. Aguarde um minuto."); return; }
+
+  // Alguns celulares/versoes do Minecraft podem descartar o caminho do endereco no /connect.
+  // Nesse caso a conexao chega "pelada" (sem sala nem token). Se existir UM site ja autenticado
+  // vindo do MESMO IP (mesmo aparelho/rede), liga o Minecraft a essa sala. Desligue com ALLOW_IP_PAIRING=0.
+  let pairedByIp = false;
+  if (IP_PAIRING && !mcPath && !token && !room && !role) {
+    const cand = [...rooms.entries()].filter(([, rr]) => rr.site && rr.site.readyState === 1 && rr.site.clientIp === ip);
+    if (cand.length === 1) { room = cand[0][0]; role = "mc"; pairedByIp = true; }
+  }
+
+  const tokenState = pairedByIp ? "pareado-por-ip" : (!token ? "ausente" : (safeEqual(token, RELAY_TOKEN) ? "ok" : "errado"));
+  log(`ws chegou: caminho=${url.pathname.replace(/^(\/mc\/[^/]+)\/.*/, "$1/***")} parametros=[${[...url.searchParams.keys()].join(",")}] role=${role || "-"} token=${tokenState} ip=${ip} ua=${String(req.headers["user-agent"] || "-").slice(0, 60)}`);
+
+  if (!pairedByIp && !safeEqual(token, RELAY_TOKEN)) {
     badTokenLimiter(ip);
+    log(`ws recusada: token ${tokenState}`);
     ws.close(4003, "Token invalido");
     return;
   }
   if (!ROOM_RE.test(room) || (role !== "site" && role !== "game" && role !== "mc")) {
+    log(`ws recusada: sala/role invalidos (sala=${room ? "ok" : "vazia"} role=${role || "-"})`);
     ws.close(4000, "Sala (4-64 letras/numeros) e role=site|game|mc sao obrigatorios");
     return;
   }
@@ -424,12 +441,14 @@ wss.on("connection", (ws, req) => {
     if (r.site && r.site.readyState === 1) r.site.send(JSON.stringify({ type: "presence", role: "game", state: "online" }));
     ws.on("pong", () => { ws.isAlive = true; });
     ws.on("message", (data) => { sess.onRaw(data.toString()).catch((e) => log(`sala ${room}: erro lendo o jogo:`, e.message)); });
-    ws.on("close", () => {
+    sess.keepAlive = setInterval(() => { try { sess.cmd("list", false); } catch {} }, 40_000);
+    ws.on("close", (code, reason) => {
+      clearInterval(sess.keepAlive);
+      log(`sala ${room}: minecraft fechou (codigo ${code}${reason && reason.length ? ", " + reason : ""})`);
       if (r.game === sess) {
         r.game = null;
         if (r.site && r.site.readyState === 1) r.site.send(JSON.stringify({ type: "presence", role: "game", state: "offline" }));
       }
-      log(`sala ${room}: minecraft saiu`);
       if (!r.site && !r.game) rooms.delete(room);
     });
     ws.on("error", (err) => log(`sala ${room}: erro (minecraft)`, err.message));
@@ -440,6 +459,7 @@ wss.on("connection", (ws, req) => {
 
   if (r[role]) { try { r[role].close(4001, "Substituida por nova conexao"); } catch {} }
   r[role] = ws;
+  ws.clientIp = ip;
   ws.isAlive = true;
   log(`sala ${room}: ${role} conectou`);
 
@@ -457,9 +477,9 @@ wss.on("connection", (ws, req) => {
     const peer = r[other];
     if (peer && peer.readyState === 1) peer.send(data.toString());
   });
-  ws.on("close", () => {
+  ws.on("close", (code) => {
     if (r[role] === ws) { r[role] = null; notify(other, "offline"); }
-    log(`sala ${room}: ${role} saiu`);
+    log(`sala ${room}: ${role} saiu (codigo ${code})`);
     if (!r.site && !r.game) rooms.delete(room);
   });
   ws.on("error", (err) => log(`sala ${room}: erro (${role})`, err.message));
@@ -470,7 +490,7 @@ const heartbeat = setInterval(() => {
   for (const ws of wss.clients) {
     if (ws.isAlive === false && !ws.noHeartbeat) { ws.terminate(); continue; }
     ws.isAlive = false;
-    try { ws.ping(); } catch {}
+    if (!ws.noHeartbeat) { try { ws.ping(); } catch {} }
   }
 }, 30_000);
 heartbeat.unref();
