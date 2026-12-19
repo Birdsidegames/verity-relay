@@ -1,0 +1,14 @@
+{
+  "name": "verity-relay",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Central telefonica: liga o site da Verity ao conector local do Minecraft.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": { "node": ">=18" },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

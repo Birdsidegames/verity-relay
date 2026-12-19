@@ -1,0 +1,296 @@
+// Relay central da Verity Nexus.
+//
+// Faz duas coisas:
+//  1) Liga uma conexao role=site a uma conexao role=game que usem o MESMO
+//     codigo de sala (?room=XXXX) e repassa mensagens JSON de um lado pro
+//     outro, sem entender o conteudo.
+//  2) Rota HTTP POST /ai: repassa uma chamada de IA (formato OpenAI) para um
+//     provedor da lista permitida (Groq, OpenRouter...), pro modo "nuvem" do site.
+//
+// SEGURANCA: tudo exige o RELAY_TOKEN (variavel de ambiente). Sem o token
+// certo nao entra conexao nenhuma nem chamada de IA. Veja README.md.
+//
+// Variaveis de ambiente (todas opcionais, menos RELAY_TOKEN em producao):
+//   RELAY_TOKEN        senha compartilhada (site + conector + este servidor)
+//   ALLOWED_ORIGINS    origens permitidas pro /ai, separadas por virgula
+//                      (ex.: https://lambent-puppy-2e71cb.netlify.app). Vazio = qualquer.
+//   AI_ALLOWED_HOSTS   hosts de IA extras permitidos, separados por virgula
+//   AI_RATE_PER_MIN    chamadas /ai por minuto por IP (padrao 20)
+//   WS_RATE_PER_MIN    conexoes WebSocket por minuto por IP (padrao 30)
+//   TRUST_PROXY_HOPS   quantos proxies confiaveis ha na frente (padrao 1, Render)
+
+const http = require("http");
+const https = require("https");
+const crypto = require("crypto");
+const { WebSocketServer } = require("ws");
+
+const PORT = process.env.PORT || 8080;
+
+// ---------------------------------------------------------------- token
+let RELAY_TOKEN = (process.env.RELAY_TOKEN || "").trim();
+let tokenGenerated = false;
+if (!RELAY_TOKEN) {
+  RELAY_TOKEN = crypto.randomBytes(16).toString("hex");
+  tokenGenerated = true;
+}
+
+function safeEqual(a, b) {
+  const ba = Buffer.from(String(a || ""));
+  const bb = Buffer.from(String(RELAY_TOKEN));
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+function log(...args) {
+  console.log(new Date().toISOString(), ...args);
+}
+
+// ---------------------------------------------------------------- limites
+function makeLimiter(max, windowMs) {
+  const hits = new Map(); // chave -> [timestamps]
+  setInterval(() => {
+    const cutoff = Date.now() - windowMs;
+    for (const [k, arr] of hits) {
+      const fresh = arr.filter((t) => t > cutoff);
+      if (fresh.length) hits.set(k, fresh); else hits.delete(k);
+    }
+  }, windowMs).unref();
+  return function allow(key) {
+    const now = Date.now();
+    const arr = (hits.get(key) || []).filter((t) => t > now - windowMs);
+    if (arr.length >= max) { hits.set(key, arr); return false; }
+    arr.push(now);
+    hits.set(key, arr);
+    return true;
+  };
+}
+
+const aiLimiter = makeLimiter(+process.env.AI_RATE_PER_MIN || 20, 60_000);
+const wsLimiter = makeLimiter(+process.env.WS_RATE_PER_MIN || 30, 60_000);
+const badTokenLimiter = makeLimiter(10, 10 * 60_000); // tentativas de token errado
+
+const TRUST_HOPS = Math.max(0, +(process.env.TRUST_PROXY_HOPS ?? 1));
+function clientIp(req) {
+  const xff = String(req.headers["x-forwarded-for"] || "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (xff.length && TRUST_HOPS > 0) return xff[Math.max(0, xff.length - TRUST_HOPS)];
+  return req.socket.remoteAddress || "?";
+}
+
+// ---------------------------------------------------------------- IA na nuvem
+const AI_HOSTS = new Set([
+  "api.groq.com",
+  "openrouter.ai",
+  "api.openai.com",
+  "generativelanguage.googleapis.com",
+  "api.together.xyz",
+  "api.mistral.ai",
+  ...(process.env.AI_ALLOWED_HOSTS || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean),
+]);
+const DEFAULT_AI_BASE_URL = "https://api.groq.com/openai/v1/chat/completions";
+const MAX_AI_BODY_BYTES = 200 * 1024;
+const AI_TIMEOUT_MS = 40_000;
+
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "").split(",").map((s) => s.trim()).filter(Boolean);
+function corsOrigin(req) {
+  const origin = req.headers.origin || "";
+  if (!ALLOWED_ORIGINS.length) return "*";
+  return ALLOWED_ORIGINS.includes(origin) ? origin : null;
+}
+
+function send(res, status, text, extra = {}) {
+  if (res.headersSent) { res.end(); return; }
+  res.writeHead(status, { "content-type": "text/plain; charset=utf-8", ...extra });
+  res.end(text);
+}
+
+function handleAiProxy(req, res, cors) {
+  const ip = clientIp(req);
+  const base = cors ? { "access-control-allow-origin": cors, vary: "Origin" } : {};
+
+  // 1) autenticacao
+  const token = req.headers["x-relay-token"];
+  if (!safeEqual(token, RELAY_TOKEN)) {
+    if (!badTokenLimiter(ip)) return send(res, 429, "Muitas tentativas erradas. Aguarde alguns minutos.", base);
+    return send(res, 401, "Token do relay invalido ou ausente.", base);
+  }
+  // 2) limite de uso
+  if (!aiLimiter(ip)) return send(res, 429, "Muitas chamadas de IA em pouco tempo. Aguarde um minuto.", { ...base, "retry-after": "60" });
+
+  let body = "";
+  let tooBig = false;
+  req.on("data", (chunk) => {
+    if (tooBig) return;
+    body += chunk;
+    if (body.length > MAX_AI_BODY_BYTES) { tooBig = true; req.destroy(); }
+  });
+  req.on("error", () => {});
+  req.on("end", () => {
+    if (tooBig) return send(res, 413, "Pedido grande demais.", base);
+    let p;
+    try { p = JSON.parse(body); } catch { return send(res, 400, "JSON invalido.", base); }
+
+    const apiKey = String(p.api_key || "").trim();
+    if (!apiKey || apiKey.length > 300 || /[\r\n]/.test(apiKey)) return send(res, 400, "api_key ausente ou invalida.", base);
+
+    // 3) provedor permitido
+    let target;
+    try { target = new URL(String(p.base_url || "").trim() || DEFAULT_AI_BASE_URL); }
+    catch { return send(res, 400, "base_url invalido.", base); }
+    if (target.protocol !== "https:" || target.username || target.password || (target.port && target.port !== "443")) {
+      return send(res, 400, "base_url precisa ser https simples (sem usuario/porta).", base);
+    }
+    if (!AI_HOSTS.has(target.hostname.toLowerCase())) {
+      return send(res, 400, "Provedor nao permitido: " + target.hostname + ". Permitidos: " + [...AI_HOSTS].join(", ") + ".", base);
+    }
+
+    // 4) validacao do conteudo
+    const msgs = Array.isArray(p.messages) ? p.messages : [];
+    if (!msgs.length || msgs.length > 60) return send(res, 400, "messages deve ter de 1 a 60 itens.", base);
+    for (const m of msgs) {
+      if (!m || typeof m.content !== "string" || m.content.length > 12000 || !["system", "user", "assistant"].includes(m.role)) {
+        return send(res, 400, "messages com formato invalido.", base);
+      }
+    }
+    const model = typeof p.model === "string" ? p.model.trim() : "";
+    if (!model || model.length > 120 || /[^\w.:\/\-]/.test(model)) return send(res, 400, "model ausente ou invalido.", base);
+
+    const forward = JSON.stringify({
+      model,
+      messages: msgs.map((m) => ({ role: m.role, content: m.content })),
+      temperature: typeof p.temperature === "number" ? Math.min(2, Math.max(0, p.temperature)) : undefined,
+      max_tokens: typeof p.max_tokens === "number" ? Math.min(1024, Math.max(1, Math.floor(p.max_tokens))) : 300,
+    });
+
+    const upstream = https.request(target, {
+      method: "POST",
+      timeout: AI_TIMEOUT_MS,
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer " + apiKey,
+        "content-length": Buffer.byteLength(forward),
+      },
+    }, (upRes) => {
+      res.writeHead(upRes.statusCode || 502, {
+        "content-type": upRes.headers["content-type"] || "application/json",
+        ...base,
+      });
+      upRes.pipe(res);
+    });
+    upstream.on("timeout", () => upstream.destroy(new Error("a IA demorou demais")));
+    upstream.on("error", (err) => {
+      log("erro chamando IA na nuvem:", err.message);
+      send(res, 502, "Nao consegui falar com a IA na nuvem: " + err.message, base);
+    });
+    upstream.end(forward);
+  });
+}
+
+// ---------------------------------------------------------------- http
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://x");
+
+  if (url.pathname === "/ai") {
+    const cors = corsOrigin(req);
+    if (req.method === "OPTIONS") {
+      if (!cors) return send(res, 403, "Origem nao permitida.");
+      return send(res, 204, "", {
+        "access-control-allow-origin": cors,
+        "access-control-allow-headers": "content-type, x-relay-token",
+        "access-control-allow-methods": "POST, OPTIONS",
+        "access-control-max-age": "600",
+        vary: "Origin",
+      });
+    }
+    if (!cors) return send(res, 403, "Origem nao permitida.");
+    if (req.method !== "POST") return send(res, 405, "Use POST.", { "access-control-allow-origin": cors });
+    return handleAiProxy(req, res, cors);
+  }
+
+  // pagina de status (sem revelar nada sensivel)
+  send(res, 200, "Relay da Verity Nexus no ar.\n");
+});
+
+// ---------------------------------------------------------------- websocket
+// salas: codigo -> { site: ws|null, game: ws|null }
+const rooms = new Map();
+const ROOM_RE = /^[A-Za-z0-9_-]{4,64}$/;
+const MAX_ROOMS = 200;
+
+function roomFor(code) {
+  let r = rooms.get(code);
+  if (!r) { r = { site: null, game: null }; rooms.set(code, r); }
+  return r;
+}
+
+const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 });
+
+wss.on("connection", (ws, req) => {
+  const ip = clientIp(req);
+  const url = new URL(req.url, "http://x");
+  const room = (url.searchParams.get("room") || "").trim();
+  const role = (url.searchParams.get("role") || "").trim();
+  const token = url.searchParams.get("token") || "";
+
+  if (!wsLimiter(ip)) { ws.close(4029, "Muitas conexoes. Aguarde um minuto."); return; }
+  if (!safeEqual(token, RELAY_TOKEN)) {
+    badTokenLimiter(ip);
+    ws.close(4003, "Token invalido");
+    return;
+  }
+  if (!ROOM_RE.test(room) || (role !== "site" && role !== "game")) {
+    ws.close(4000, "Sala (4-64 letras/numeros) e role=site|game sao obrigatorios");
+    return;
+  }
+  if (!rooms.has(room) && rooms.size >= MAX_ROOMS) { ws.close(4008, "Servidor cheio"); return; }
+
+  const r = roomFor(room);
+  const other = role === "site" ? "game" : "site";
+
+  if (r[role]) { try { r[role].close(4001, "Substituida por nova conexao"); } catch {} }
+  r[role] = ws;
+  ws.isAlive = true;
+  log(`sala ${room}: ${role} conectou`);
+
+  // avisa o outro lado que alguem entrou/saiu (o site usa isso pra mostrar o estado do jogo)
+  const notify = (peerRole, state) => {
+    const peer = r[peerRole];
+    if (peer && peer.readyState === 1) peer.send(JSON.stringify({ type: "presence", role, state }));
+  };
+  notify(other, "online");
+  // quem acabou de entrar fica sabendo se o outro lado ja esta la
+  if (r[other] && r[other].readyState === 1) ws.send(JSON.stringify({ type: "presence", role: other, state: "online" }));
+
+  ws.on("pong", () => { ws.isAlive = true; });
+  ws.on("message", (data) => {
+    const peer = r[other];
+    if (peer && peer.readyState === 1) peer.send(data.toString());
+  });
+  ws.on("close", () => {
+    if (r[role] === ws) { r[role] = null; notify(other, "offline"); }
+    log(`sala ${room}: ${role} saiu`);
+    if (!r.site && !r.game) rooms.delete(room);
+  });
+  ws.on("error", (err) => log(`sala ${room}: erro (${role})`, err.message));
+});
+
+// derruba conexoes mortas (celular que perdeu sinal, PC suspenso...)
+const heartbeat = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (ws.isAlive === false) { ws.terminate(); continue; }
+    ws.isAlive = false;
+    try { ws.ping(); } catch {}
+  }
+}, 30_000);
+heartbeat.unref();
+
+server.listen(PORT, () => {
+  log(`Relay da Verity Nexus ouvindo na porta ${PORT}`);
+  if (tokenGenerated) {
+    log("ATENCAO: RELAY_TOKEN nao foi definido. Token temporario desta execucao: " + RELAY_TOKEN);
+    log("Ele muda a cada reinicio. Defina a variavel de ambiente RELAY_TOKEN no seu host pra fixar uma senha.");
+  } else {
+    log("RELAY_TOKEN carregado do ambiente.");
+  }
+});
+
+module.exports = { server, wss, RELAY_TOKEN: () => RELAY_TOKEN };
