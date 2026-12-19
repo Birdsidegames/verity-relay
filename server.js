@@ -373,6 +373,21 @@ class McSession {
   }
 }
 
+// ---------------------------------------------------------------- diagnostico de baixo nivel
+// Registra tudo que chega ao servidor ANTES de virar WebSocket (pedidos HTTP, tentativas de upgrade
+// e handshakes recusados). Serve pra descobrir por que o Minecraft nao consegue conectar.
+const redactPath = (p) => String(p || "").replace(/^(\/mc\/[^/]+)\/.*/, "$1/***").slice(0, 80);
+server.on("request", (req) => {
+  const u = new URL(req.url, "http://x");
+  if (u.pathname === "/ai") return;
+  log(`http: ${req.method} ${redactPath(u.pathname)} ua=${String(req.headers["user-agent"] || "-").slice(0, 60)} upgrade=${req.headers.upgrade || "-"}`);
+});
+server.on("upgrade", (req) => {
+  const u = new URL(req.url, "http://x");
+  log(`upgrade pedido: ${redactPath(u.pathname)} protocolos=${req.headers["sec-websocket-protocol"] || "-"} versao=${req.headers["sec-websocket-version"] || "-"} origin=${req.headers.origin || "-"} ua=${String(req.headers["user-agent"] || "-").slice(0, 60)}`);
+});
+server.on("clientError", (err) => { log("clientError:", err && (err.code || err.message)); });
+
 // ---------------------------------------------------------------- websocket
 // salas: codigo -> { site: ws|null, game: ws|null }
 const rooms = new Map();
@@ -386,7 +401,12 @@ function roomFor(code) {
   return r;
 }
 
-const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 });
+// O Minecraft pede o subprotocolo "com.microsoft.minecraft.wsencrypt". Se o servidor aceitar, o jogo
+// espera uma negociacao de criptografia propria e derruba a conexao quando ela nao vem. Por isso NUNCA
+// aceitamos subprotocolo nenhum (o conector original em Python tambem nao aceitava): a conexao segue sem ele.
+const wss = new WebSocketServer({ server, maxPayload: 64 * 1024, handleProtocols: () => false });
+wss.on("wsClientError", (err) => { log("handshake websocket recusado:", err && err.message); });
+wss.on("error", (err) => { log("erro no servidor websocket:", err && err.message); });
 
 wss.on("connection", (ws, req) => {
   const ip = clientIp(req);
